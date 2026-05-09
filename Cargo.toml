@@ -1,0 +1,50 @@
+[package]
+name = "bevy_a5"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A Bevy plugin providing A5 geospatial pentagonal cells for floating origin use and spatial queries"
+license = "MIT"
+readme = "README.md"
+# TODO: replace with the real Git URL once the repo is pushed.
+repository = "https://github.com/jonititan/bevy_a5"
+documentation = "https://docs.rs/bevy_a5"
+keywords = ["bevy", "a5", "geospatial", "planetary", "gamedev"]
+categories = ["game-development", "science::geo"]
+authors = ["Jonathan Pelham"]
+exclude = [
+    "assets/tiles/**",
+    "target/**",
+    ".git/**",
+]
+
+[dependencies]
+bevy_app = "0.18"
+bevy_asset = "0.18"
+bevy_ecs = "0.18"
+bevy_gizmos = "0.18"
+bevy_input = "0.18"
+bevy_math = "0.18"
+bevy_mesh = "0.18"
+bevy_time = "0.18"
+bevy_transform = "0.18"
+bevy_reflect = "0.18"
+bevy_platform = "0.18"
+bevy_color = "0.18"
+bevy_window = "0.18"
+a5 = "0.7"
+smallvec = "1"
+
+[dev-dependencies]
+bevy = "0.18"
+bevy_slippy_tiles = "0.11"
+rand = "0.8"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "spatial_index"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
