@@ -218,16 +218,118 @@ impl Default for CellTracker {
     }
 }
 
+/// Internal cross-entity lookup cache used by
+/// [`update_geo_cells_from_world_pos`]. Hashes world positions to a coarse
+/// `(i32, i32)` cartesian bucket and remembers which `GeoCell` was last
+/// resolved for each bucket. On a hit, the cached cell is verified by
+/// comparing the query position against the cell's centre and a
+/// conservative inscribed-radius bound — if the verification passes we
+/// return the cached cell directly; if not, we fall through to the full
+/// `GeoCell::from_world_pos_f32` lookup and refresh the cache.
+///
+/// The cache is rebuilt whenever the configured resolution changes
+/// (typical games stay at one resolution, so this rarely fires). Entry
+/// count is capped to keep memory bounded under pathological scatter
+/// patterns; on overflow we wipe and rebuild on demand.
+///
+/// Sphere-3D world positions (FloatingOrigin pattern) get the verified-hit
+/// fast path. Flat-2D-projection users will see verifications fail and
+/// fall through to the full lookup every time — correct, but no speed-up.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BucketLookupCache {
+    resolution: Option<i32>,
+    /// Squared inscribed-radius bound at the current resolution. Cached
+    /// once per resolution to avoid recomputing the sqrt each call.
+    inscribed_squared: f32,
+    /// Side length of one cartesian bucket in metres. Set to ~half the
+    /// cell's inscribed radius so adjacent buckets rarely span a cell
+    /// boundary.
+    bucket_size_m: f64,
+    entries: bevy_platform::collections::HashMap<(i32, i32), CachedCell>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedCell {
+    raw: u64,
+    /// World-space position of the cell's centre, used to verify each
+    /// cache hit by distance comparison.
+    centre: Vec3,
+}
+
+/// Maximum bucket-cache entries before a wipe-and-rebuild. ~512 KiB at
+/// peak: keeps the cache footprint predictable on pathological scatter.
+const BUCKET_CACHE_MAX_ENTRIES: usize = 65_536;
+
+impl BucketLookupCache {
+    fn ensure_resolution(&mut self, resolution: i32) {
+        if self.resolution == Some(resolution) {
+            return;
+        }
+        self.entries.clear();
+        self.resolution = Some(resolution);
+        let half_edge = (a5::cell_area(resolution) as f32).sqrt() * 0.5;
+        self.inscribed_squared = half_edge * half_edge;
+        // Bucket smaller than the inscribed radius — most queries hashing
+        // to the same bucket will also be in the same cell.
+        self.bucket_size_m = (half_edge * 0.5).max(1.0) as f64;
+    }
+
+    fn key_for(&self, pos: Vec3) -> (i32, i32) {
+        let bs = self.bucket_size_m;
+        (
+            (pos.x as f64 / bs).floor() as i32,
+            (pos.z as f64 / bs).floor() as i32,
+        )
+    }
+
+    /// Returns `Some(cell)` if the bucket has a cached cell *and* the
+    /// query position falls within its inscribed-radius bound; `None`
+    /// otherwise. Caller must fall back to a full lookup on `None`.
+    fn try_lookup(&self, key: (i32, i32), pos: Vec3) -> Option<GeoCell> {
+        let cached = self.entries.get(&key)?;
+        if (pos - cached.centre).length_squared() < self.inscribed_squared {
+            Some(GeoCell::new(cached.raw))
+        } else {
+            None
+        }
+    }
+
+    fn store(&mut self, key: (i32, i32), cell: GeoCell, centre_world: Vec3) {
+        if self.entries.len() >= BUCKET_CACHE_MAX_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            key,
+            CachedCell {
+                raw: cell.raw(),
+                centre: centre_world,
+            },
+        );
+    }
+}
+
 /// System: keep `GeoCell` in sync with `GlobalTransform` for every entity
 /// tagged with [`CellTracker`].
 ///
-/// The expensive `GeoCell::from_world_pos` call is skipped when the entity
-/// has moved less than `0.5 * sqrt(cell_area_at_resolution)` from the
-/// position at which its current cell was last resolved. This is a
-/// conservative bound: half the characteristic cell-edge length is always
-/// less than the inscribed-circle radius of an A5 pentagon, so we will
-/// never miss a cell crossing — only sometimes pay an unnecessary lookup
-/// when the entity is near a cell boundary.
+/// The expensive `GeoCell::from_world_pos` call is skipped via two layered
+/// caches:
+///
+/// 1. **Per-entity temporal cache** ([`CellTracker`]'s internal
+///    `last_resolved_at`) — if
+///    the entity hasn't moved further than `0.5 · sqrt(cell_area)` since
+///    its previous resolve, the lookup is a no-op. This is the dominant
+///    saver in slow-moving game loops.
+/// 2. **Cross-entity bucket cache** (`Local<BucketLookupCache>`) — when
+///    one entity *does* need to resolve, the result is keyed by a coarse
+///    cartesian bucket and reused for any other entity passing through the
+///    same neighbourhood that same frame. Verified per-hit so cell
+///    boundaries are never crossed silently.
+///
+/// Both bounds are conservative: half a cell-edge is always less than the
+/// inscribed-circle radius of an A5 pentagon, so we never miss a cell
+/// crossing — only sometimes pay an unnecessary lookup near a cell
+/// boundary.
 ///
 /// Writes `GeoCell` via [`Mut::set_if_neq`] so `Changed<GeoCell>` (and
 /// downstream consumers like `CellEntityIndex`) only fires on real cell
@@ -236,6 +338,8 @@ impl Default for CellTracker {
 /// Registered automatically in `PostUpdate` by `BevyA5Plugin`, before
 /// `propagate_geo_transforms`.
 pub fn update_geo_cells_from_world_pos(
+    planet: Res<crate::planet::PlanetSettings>,
+    mut cache: Local<BucketLookupCache>,
     mut q: Query<(&GlobalTransform, &mut GeoCell, &mut CellTracker)>,
 ) {
     for (gt, mut cell, mut tracker) in q.iter_mut() {
@@ -248,9 +352,25 @@ pub fn update_geo_cells_from_world_pos(
         if !needs_resolve {
             continue;
         }
-        let Some(new_cell) = GeoCell::from_world_pos_f32(world, tracker.resolution) else {
-            continue;
+
+        cache.ensure_resolution(tracker.resolution);
+        let key = cache.key_for(world);
+
+        let new_cell = if let Some(c) = cache.try_lookup(key, world) {
+            c
+        } else {
+            let Some(c) = GeoCell::from_world_pos_f32(world, tracker.resolution) else {
+                continue;
+            };
+            // Stash the cell's world-space centre for future verification.
+            // Skipped silently if the centre projection fails — we still
+            // return the correct cell to the caller, just don't cache it.
+            if let Some(centre) = coord::cell_to_dvec3(c.raw(), planet.radius) {
+                cache.store(key, c, centre.as_vec3());
+            }
+            c
         };
+
         cell.set_if_neq(new_cell);
         tracker.last_resolved_at = Some(world);
     }
@@ -260,17 +380,25 @@ pub fn update_geo_cells_from_world_pos(
 mod tests {
     use super::*;
 
+    use bevy_ecs::schedule::Schedule;
+    use bevy_ecs::world::World;
+    use bevy_transform::components::{GlobalTransform, Transform};
+
+    /// Helper — spin up a minimal World wired to run
+    /// `update_geo_cells_from_world_pos` for tests.
+    fn world_with_planet() -> World {
+        let mut world = World::new();
+        world.insert_resource(crate::planet::PlanetSettings::earth());
+        world
+    }
+
     #[test]
     fn cell_tracker_skips_resolve_within_half_edge() {
         // When the entity hasn't moved more than half a cell-edge from the
         // last resolve, `update_geo_cells_from_world_pos` must skip the
         // expensive lookup and leave both `last_resolved_at` and `GeoCell`
         // untouched.
-        use bevy_ecs::schedule::Schedule;
-        use bevy_ecs::world::World;
-        use bevy_transform::components::{GlobalTransform, Transform};
-
-        let mut world = World::new();
+        let mut world = world_with_planet();
         let resolution = 9;
         let half_edge = (a5::cell_area(resolution) as f32).sqrt() * 0.5;
 
@@ -305,11 +433,7 @@ mod tests {
 
     #[test]
     fn cell_tracker_resolves_on_first_pass() {
-        use bevy_ecs::schedule::Schedule;
-        use bevy_ecs::world::World;
-        use bevy_transform::components::{GlobalTransform, Transform};
-
-        let mut world = World::new();
+        let mut world = world_with_planet();
         let pos = Vec3::new(6_400_000.0, 0.0, 0.0);
         let entity = world
             .spawn((
@@ -330,6 +454,78 @@ mod tests {
         // And it should match a direct lookup.
         let expected = GeoCell::from_world_pos_f32(pos, 7).unwrap();
         assert_eq!(cell_after, expected);
+    }
+
+    #[test]
+    fn bucket_cache_returns_same_cell_as_uncached_path() {
+        // Two entities at slightly-different positions in the same coarse
+        // bucket — first miss populates the cache, second one hits the
+        // cache and must return the *same* cell as a direct lookup.
+        // Locks in the verification step's correctness.
+        let mut world = world_with_planet();
+        let resolution = 7;
+
+        // Force last_resolved_at = None so each entity will go through
+        // the lookup path on the first schedule run.
+        let pos_a = Vec3::new(6_400_000.0, 0.0, 0.0);
+        // pos_b is 1 m east of pos_a — same A5 cell at res 7 (~5 km edges)
+        // and same coarse bucket.
+        let pos_b = pos_a + Vec3::new(1.0, 0.0, 0.0);
+
+        let entity_a = world
+            .spawn((
+                GeoCell::default(),
+                CellTracker::new(resolution),
+                GlobalTransform::from(Transform::from_translation(pos_a)),
+            ))
+            .id();
+        let entity_b = world
+            .spawn((
+                GeoCell::default(),
+                CellTracker::new(resolution),
+                GlobalTransform::from(Transform::from_translation(pos_b)),
+            ))
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(update_geo_cells_from_world_pos);
+        schedule.run(&mut world);
+
+        let cell_a = *world.get::<GeoCell>(entity_a).unwrap();
+        let cell_b = *world.get::<GeoCell>(entity_b).unwrap();
+        let direct = GeoCell::from_world_pos_f32(pos_b, resolution).unwrap();
+        assert_eq!(cell_a, direct);
+        assert_eq!(cell_b, direct);
+    }
+
+    #[test]
+    fn bucket_cache_invalidates_on_resolution_change() {
+        // Switching tracker resolution between schedule runs must rebuild
+        // the cache so we don't return a cell at the wrong resolution.
+        let mut world = world_with_planet();
+        let pos = Vec3::new(6_400_000.0, 0.0, 0.0);
+
+        let entity = world
+            .spawn((
+                GeoCell::default(),
+                CellTracker::new(7),
+                GlobalTransform::from(Transform::from_translation(pos)),
+            ))
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(update_geo_cells_from_world_pos);
+        schedule.run(&mut world);
+        assert_eq!(world.get::<GeoCell>(entity).unwrap().resolution(), 7);
+
+        // Bump resolution and force a re-resolve.
+        {
+            let mut tracker = world.get_mut::<CellTracker>(entity).unwrap();
+            tracker.resolution = 9;
+            tracker.invalidate();
+        }
+        schedule.run(&mut world);
+        assert_eq!(world.get::<GeoCell>(entity).unwrap().resolution(), 9);
     }
 
     #[test]
