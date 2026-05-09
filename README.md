@@ -120,7 +120,6 @@ but expect breakage at minor versions until 1.0:
 - [ ] Multi-`FloatingOrigin` (split-screen / networked players)
 - [ ] Observer-based `CellEntityIndex` maintenance for instant reactivity
 
-See the roadmap in [`GUIDE.md`](GUIDE.md) for detail.
 
 ## License
 
