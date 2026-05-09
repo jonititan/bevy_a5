@@ -73,10 +73,6 @@ fn setup(mut commands: Commands) {
 }
 ```
 
-For the full API tour — cell-local frame conventions, recentre semantics,
-visualisation helpers, distance / bearing math, the spatial-index pattern —
-see [`GUIDE.md`](GUIDE.md).
-
 ## Examples
 
 ```bash
